@@ -149,7 +149,16 @@ sslcheck -f appliances.txt --allow-untrusted
 - 10-second socket timeout per domain.
 - SNI is sent (`server_hostname`).
 - A cert that fails validation costs two connections: one verifying, one to read the raw DER.
-- Expiry is compared by date, not timestamp.
+- Expiry is compared by date in UTC, not by timestamp — `notAfter` is GMT, so the local clock is never used.
+- Duplicate entries in a domains file are checked once.
+
+## Tests
+
+Stdlib `unittest`, no network, no fixtures on disk — the ASN.1 parser is exercised against certificates built byte by byte in the test file.
+
+```bash
+python3 -m unittest -v test_sslcheck
+```
 
 ## License
 

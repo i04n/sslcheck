@@ -18,7 +18,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 import ssl
 import socket
 import argparse
@@ -26,6 +26,7 @@ import sys
 import os
 import time
 import json
+from collections import Counter
 from threading import Thread, Lock
 import concurrent.futures
 import configparser
@@ -168,7 +169,11 @@ def _extract_not_after(der):
     length, i = _asn1_len(der, i)
     time_str = der[i:i + length].decode('ascii')
     if tag == 0x17:  # UTCTime: YYMMDDHHMMSSZ
-        return datetime.strptime(time_str, '%y%m%d%H%M%SZ').date()
+        # RFC 5280 pivots two-digit years at 50 (>=50 is 19xx); strptime's %y
+        # pivots at 69, so a notAfter of 55 would read as 2055, not 1955.
+        parsed = datetime.strptime(time_str, '%y%m%d%H%M%SZ')
+        yy = int(time_str[:2])
+        return parsed.replace(year=(1900 + yy) if yy >= 50 else (2000 + yy)).date()
     if tag == 0x18:  # GeneralizedTime: YYYYMMDDHHMMSSZ
         return datetime.strptime(time_str, '%Y%m%d%H%M%SZ').date()
     raise ValueError(f"unexpected time tag 0x{tag:02x}")
@@ -240,6 +245,132 @@ def classify(days_remaining, error, validation_error, threshold, allow_untrusted
     if days_remaining <= threshold:
         return 'expiring'
     return 'valid'
+
+
+def load_domains(args, config):
+    """Resolve the domain list from -d, -f or the config file, in that order."""
+    if args.domains:
+        domains = args.domains
+    elif args.file:
+        try:
+            with open(args.file, "r") as file:
+                domains = [line.strip() for line in file if line.strip()]
+        except OSError as e:
+            print(f"{INDENT}{Colors.RED}Error:{Colors.END} could not read '{args.file}': "
+                  f"{e.strerror or e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        domains = parse_domains_from_config(config)
+
+    if not domains:
+        print(f"{INDENT}{Colors.RED}Error:{Colors.END} no domains specified", file=sys.stderr)
+        print(f"{INDENT}{Colors.GRAY}Pass -d <domain>, -f <file>, or set domains in sslcheck.conf.{Colors.END}", file=sys.stderr)
+        print(f"{INDENT}{Colors.GRAY}Run --create-sample to write an example file.{Colors.END}", file=sys.stderr)
+        sys.exit(1)
+
+    # Inventories get concatenated; duplicates would be checked, rendered and
+    # counted twice. dict.fromkeys dedupes while preserving order.
+    return list(dict.fromkeys(domains))
+
+
+def summarize(results, threshold, allow_untrusted=False):
+    """Set r['status'] on every result and return the counts. No I/O."""
+    for r in results:
+        r['status'] = classify(r['days_remaining'], r['error'], r['validation_error'],
+                               threshold, allow_untrusted)
+    counts = Counter(r['status'] for r in results)
+    # Not a status: certificates reported as valid/expiring despite a failed
+    # chain, which only --allow-untrusted can produce.
+    counts['unverified'] = sum(
+        1 for r in results if r['validation_error'] and r['status'] in ('valid', 'expiring')
+    )
+    return counts
+
+
+def exit_code(counts):
+    """1 when any certificate needs attention, 0 otherwise."""
+    return 1 if counts['expired'] or counts['untrusted'] or counts['error'] else 0
+
+
+def render_json(results, out=sys.stdout):
+    payload = [{
+        'domain': r['domain'],
+        'port': r['port'],
+        'status': r['status'],
+        'expiry_date': r['expiry_date'].isoformat() if r['expiry_date'] else None,
+        'days_remaining': r['days_remaining'],
+        'verified': r['error'] is None and r['validation_error'] is None,
+        'validation_error': r['validation_error'],
+        'error': r['error'],
+    } for r in results]
+    print(json.dumps(payload, indent=2), file=out)
+
+
+def render_results(results, counts, name_width, elapsed, out=sys.stdout):
+    """Print the result rows, the tally and the verdict."""
+    for r in results:
+        color_fn, label = STATUS_STYLE[r['status']]
+        color = color_fn()
+        name = r['domain'][:name_width]
+        row = f"{INDENT}{color}{DOT}{Colors.END} {name:<{name_width}}  {color}{label:<10}{Colors.END}"
+        if r['error']:
+            print(f"{row} {Colors.GRAY}{'':<24}{r['error'][:56]}{Colors.END}", file=out)
+            continue
+        days = r['days_remaining']
+        when = f"{days}d left" if days > 0 else f"{-days}d ago"
+        note = ''
+        if r['validation_error'] and r['status'] != 'expired':
+            mark = '' if r['status'] == 'untrusted' else '⚠ '
+            note = f"{mark}{r['validation_error'][:44]}"
+        detail = f"{str(r['expiry_date']):<12}{when:<11}{note}".rstrip()
+        print(f"{row} {Colors.GRAY}{detail}{Colors.END}", file=out)
+
+    print(file=out)
+    tally = [
+        (counts['valid'], 'valid', Colors.GREEN),
+        (counts['expiring'], 'expiring', Colors.YELLOW),
+        (counts['untrusted'], 'untrusted', Colors.MAGENTA),
+        (counts['expired'], 'expired', Colors.RED),
+        (counts['error'], 'error' if counts['error'] == 1 else 'errors', Colors.RED),
+    ]
+    parts = [f"{color}{count} {label}{Colors.END}" for count, label, color in tally if count]
+    separator = f"{Colors.GRAY} · {Colors.END}"
+    print(f"{INDENT}{separator.join(parts)}", file=out)
+    if counts['unverified']:
+        print(f"{INDENT}{Colors.YELLOW}{counts['unverified']} unverified{Colors.END} "
+              f"{Colors.GRAY}· reported valid via --allow-untrusted{Colors.END}", file=out)
+
+    needs_attention = counts['expired'] + counts['untrusted'] + counts['error']
+    if needs_attention:
+        noun, verb = ('domain', 'needs') if needs_attention == 1 else ('domains', 'need')
+        print(f"{INDENT}{Colors.RED}✗{Colors.END} {needs_attention} {noun} {verb} attention", file=out)
+    elif counts['expiring'] or counts['unverified']:
+        print(f"{INDENT}{Colors.YELLOW}!{Colors.END} monitoring needed", file=out)
+    else:
+        print(f"{INDENT}{Colors.GREEN}✓{Colors.END} all certificates valid", file=out)
+    print(f"{INDENT}{Colors.GRAY}Done in {elapsed:.1f}s{Colors.END}", file=out)
+
+
+def log_results(results, counts, threshold):
+    logging.info("SSL Certificate check completed")
+    logging.info(
+        f"Results: {counts['valid']} valid, {counts['expiring']} expiring soon, "
+        f"{counts['untrusted']} untrusted, {counts['expired']} expired, "
+        f"{counts['error']} errors, {counts['unverified']} unverified"
+    )
+    for r in results:
+        if r['error']:
+            logging.error(f"{r['domain']}: {r['error']}")
+        elif r['status'] == 'expired':
+            logging.critical(f"{r['domain']}: Certificate EXPIRED on {r['expiry_date']}")
+        elif r['status'] == 'untrusted':
+            logging.critical(f"{r['domain']}: Certificate FAILED validation ({r['validation_error']}), expires {r['expiry_date']}")
+        elif r['validation_error']:
+            logging.warning(f"{r['domain']}: Certificate unverified ({r['validation_error']}), expires {r['expiry_date']} in {r['days_remaining']} days")
+        elif r['days_remaining'] <= threshold:
+            logging.warning(f"{r['domain']}: Certificate expires in {r['days_remaining']} days on {r['expiry_date']}")
+        else:
+            logging.info(f"{r['domain']}: Certificate valid for {r['days_remaining']} days (expires {r['expiry_date']})")
 
 
 def main():
@@ -318,34 +449,16 @@ Examples:
     if threshold is None:
         threshold = get_alert_days_from_config(config)
 
-    domains = []
-    if args.domains:
-        domains = args.domains
-    elif args.file:
-        if not os.path.exists(args.file):
-            print(f"{INDENT}{Colors.RED}Error:{Colors.END} file '{args.file}' not found", file=sys.stderr)
-            sys.exit(1)
-        try:
-            with open(args.file, "r") as file:
-                domains = [line.strip() for line in file if line.strip()]
-        except Exception as e:
-            print(f"{INDENT}{Colors.RED}Error:{Colors.END} could not read '{args.file}': {e}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        domains = parse_domains_from_config(config)
-
-    if not domains:
-        print(f"{INDENT}{Colors.RED}Error:{Colors.END} no domains specified", file=sys.stderr)
-        print(f"{INDENT}{Colors.GRAY}Pass -d <domain>, -f <file>, or set domains in sslcheck.conf.{Colors.END}", file=sys.stderr)
-        print(f"{INDENT}{Colors.GRAY}Run --create-sample to write an example file.{Colors.END}", file=sys.stderr)
-        sys.exit(1)
+    domains = load_domains(args, config)
 
     if args.log_file:
         logging.info(f"SSL Certificate check started for {len(domains)} domains")
         logging.info(f"Domains: {', '.join(domains)}")
         logging.info(f"Port: {args.port}, Threshold: {threshold} days")
 
-    current_date = datetime.now().date()
+    # notAfter is GMT in both parse paths, so 'today' must be UTC too —
+    # a local date is a full day off east or west of the meridian.
+    current_date = datetime.now(timezone.utc).date()
 
     started = time.monotonic()
     name_width = min(max(len(d) for d in domains), 44)
@@ -355,7 +468,7 @@ Examples:
         print(f"{INDENT}{Colors.BOLD}sslcheck{Colors.END} {Colors.GRAY}{meta}{Colors.END}")
         print()
 
-    state = {d: {'status': 'pending', 'start': time.monotonic(), 'elapsed': None} for d in domains}
+    state = {d: {'status': 'pending', 'start': None, 'elapsed': None} for d in domains}
     state_lock = Lock()
     spinner_pos = [0]
     lines_rendered = [0]
@@ -370,15 +483,17 @@ Examples:
         count = 0
         for d in domains:
             st = state[d]
-            if st['status'] == 'pending':
-                elapsed = time.monotonic() - st['start']
+            if st['status'] == 'pending' and st['start'] is None:
+                glyph, label, timing = f"{Colors.GRAY}{spin}", 'queued', ''
+            elif st['status'] == 'pending':
                 glyph, label = f"{Colors.GRAY}{spin}", 'checking'
+                timing = f"{time.monotonic() - st['start']:>4.1f}s"
             elif st['status'] == 'completed':
-                elapsed, glyph, label = st['elapsed'], f"{Colors.GREEN}{DOT}", 'done'
+                glyph, label, timing = f"{Colors.GREEN}{DOT}", 'done', f"{st['elapsed']:>4.1f}s"
             else:
-                elapsed, glyph, label = st['elapsed'], f"{Colors.RED}{DOT}", 'failed'
-            line = (f"{INDENT}{glyph}{Colors.END} {d:<{name_width}}  "
-                    f"{Colors.GRAY}{label:<9}{elapsed:>4.1f}s{Colors.END}")
+                glyph, label, timing = f"{Colors.RED}{DOT}", 'failed', f"{st['elapsed']:>4.1f}s"
+            line = (f"{INDENT}{glyph}{Colors.END} {d[:name_width]:<{name_width}}  "
+                    f"{Colors.GRAY}{label:<9}{timing}{Colors.END}")
             out.write(f'\r\033[K{line}\n')
             count += 1
         done = sum(1 for d in domains if state[d]['status'] != 'pending')
@@ -396,10 +511,12 @@ Examples:
                 render_live()
             elif not json_mode:
                 color = Colors.GREEN if status == 'completed' else Colors.RED
-                print(f"{INDENT}{color}{DOT}{Colors.END} {domain:<{name_width}}  "
+                print(f"{INDENT}{color}{DOT}{Colors.END} {domain[:name_width]:<{name_width}}  "
                       f"{Colors.GRAY}{st['elapsed']:.1f}s{Colors.END}")
 
     def check_domain(domain):
+        with state_lock:
+            state[domain]['start'] = time.monotonic()
         expiry_date, error, validation_error = get_certificate_expiry(
             domain, args.port, args.ca_file, args.ca_path)
         if expiry_date:
@@ -452,98 +569,20 @@ Examples:
             sys.stdout.write('\033[?25h')
             sys.stdout.flush()
 
-    results.sort(key=lambda x: (x['error'] is not None, x['days_remaining'] if x['days_remaining'] is not None else -999))
+    results.sort(key=lambda x: (x['error'] is not None,
+                                x['days_remaining'] if x['days_remaining'] is not None else float('-inf')))
 
-    valid_count = warning_count = untrusted_count = expired_count = error_count = 0
-    for r in results:
-        r['status'] = classify(r['days_remaining'], r['error'], r['validation_error'],
-                               threshold, args.allow_untrusted)
-        if r['status'] == 'valid':
-            valid_count += 1
-        elif r['status'] == 'expiring':
-            warning_count += 1
-        elif r['status'] == 'untrusted':
-            untrusted_count += 1
-        elif r['status'] == 'expired':
-            expired_count += 1
-        else:
-            error_count += 1
-    unverified_count = sum(
-        1 for r in results if r['validation_error'] and r['status'] not in ('untrusted', 'expired')
-    )
+    counts = summarize(results, threshold, args.allow_untrusted)
 
     if json_mode:
-        payload = [{
-            'domain': r['domain'],
-            'port': r['port'],
-            'status': r['status'],
-            'expiry_date': r['expiry_date'].isoformat() if r['expiry_date'] else None,
-            'days_remaining': r['days_remaining'],
-            'verified': r['error'] is None and r['validation_error'] is None,
-            'validation_error': r['validation_error'],
-            'error': r['error'],
-        } for r in results]
-        print(json.dumps(payload, indent=2))
+        render_json(results)
     else:
-        for r in results:
-            color_fn, label = STATUS_STYLE[r['status']]
-            color = color_fn()
-            row = f"{INDENT}{color}{DOT}{Colors.END} {r['domain']:<{name_width}}  {color}{label:<10}{Colors.END}"
-            if r['error']:
-                print(f"{row} {Colors.GRAY}{'':<24}{r['error'][:56]}{Colors.END}")
-                continue
-            days = r['days_remaining']
-            when = f"{days}d left" if days > 0 else f"{-days}d ago"
-            note = ''
-            if r['validation_error'] and r['status'] != 'expired':
-                mark = '' if r['status'] == 'untrusted' else '⚠ '
-                note = f"{mark}{r['validation_error'][:44]}"
-            detail = f"{str(r['expiry_date']):<12}{when:<11}{note}".rstrip()
-            print(f"{row} {Colors.GRAY}{detail}{Colors.END}")
-
-        print()
-        tally = [
-            (valid_count, 'valid', Colors.GREEN),
-            (warning_count, 'expiring', Colors.YELLOW),
-            (untrusted_count, 'untrusted', Colors.MAGENTA),
-            (expired_count, 'expired', Colors.RED),
-            (error_count, 'error' if error_count == 1 else 'errors', Colors.RED),
-        ]
-        parts = [f"{color}{count} {label}{Colors.END}" for count, label, color in tally if count]
-        print(f"{INDENT}{f'{Colors.GRAY} · {Colors.END}'.join(parts)}")
-        if unverified_count:
-            print(f"{INDENT}{Colors.YELLOW}{unverified_count} unverified{Colors.END} "
-                  f"{Colors.GRAY}· reported valid via --allow-untrusted{Colors.END}")
-
-        needs_attention = expired_count + untrusted_count + error_count
-        if needs_attention:
-            noun, verb = ('domain', 'needs') if needs_attention == 1 else ('domains', 'need')
-            print(f"{INDENT}{Colors.RED}✗{Colors.END} {needs_attention} {noun} {verb} attention")
-        elif warning_count or unverified_count:
-            print(f"{INDENT}{Colors.YELLOW}!{Colors.END} monitoring needed")
-        else:
-            print(f"{INDENT}{Colors.GREEN}✓{Colors.END} all certificates valid")
-        print(f"{INDENT}{Colors.GRAY}Done in {time.monotonic() - started:.1f}s{Colors.END}")
+        render_results(results, counts, name_width, time.monotonic() - started)
 
     if args.log_file:
-        logging.info("SSL Certificate check completed")
-        logging.info(f"Results: {valid_count} valid, {warning_count} expiring soon, {untrusted_count} untrusted, {expired_count} expired, {error_count} errors, {unverified_count} unverified")
-        for r in results:
-            if r['error']:
-                logging.error(f"{r['domain']}: {r['error']}")
-            elif r['days_remaining'] is not None:
-                if r['status'] == 'expired':
-                    logging.critical(f"{r['domain']}: Certificate EXPIRED on {r['expiry_date']}")
-                elif r['status'] == 'untrusted':
-                    logging.critical(f"{r['domain']}: Certificate FAILED validation ({r['validation_error']}), expires {r['expiry_date']}")
-                elif r['validation_error']:
-                    logging.warning(f"{r['domain']}: Certificate unverified ({r['validation_error']}), expires {r['expiry_date']} in {r['days_remaining']} days")
-                elif r['days_remaining'] <= threshold:
-                    logging.warning(f"{r['domain']}: Certificate expires in {r['days_remaining']} days on {r['expiry_date']}")
-                else:
-                    logging.info(f"{r['domain']}: Certificate valid for {r['days_remaining']} days (expires {r['expiry_date']})")
+        log_results(results, counts, threshold)
 
-    sys.exit(1 if expired_count or error_count or untrusted_count else 0)
+    sys.exit(exit_code(counts))
 
 
 if __name__ == "__main__":
