@@ -191,40 +191,73 @@ def build_context(ca_file=None, ca_path=None):
     return context
 
 
-def get_certificate_expiry(domain, port=DEFAULT_PORT, ca_file=None, ca_path=None):
-    """Return (expiry_date, error, validation_error).
+def resolve_targets(domains, port, all_ips=False):
+    """[(domain, address, label)] — one entry per domain, or one per IP.
+
+    address is None when the OS picks (and may fail over between records);
+    with all_ips every A/AAAA record becomes its own target, which is what
+    catches a chain deployed to some nodes of a rotation but not others.
+    """
+    if not all_ips:
+        return [(d, None, d) for d in domains]
+    targets = []
+    for domain in domains:
+        try:
+            infos = socket.getaddrinfo(domain, port, type=socket.SOCK_STREAM)
+        except OSError:
+            # Let the check itself report the resolution failure, once.
+            targets.append((domain, None, domain))
+            continue
+        for ip in dict.fromkeys(info[4][0] for info in infos):
+            targets.append((domain, ip, f"{domain} {ip}"))
+    return targets
+
+
+def check_certificate(domain, port=DEFAULT_PORT, ca_file=None, ca_path=None, address=None):
+    """Read one certificate. Returns {expiry_date, error, validation_error, ip}.
 
     error            — no certificate could be read at all (network/protocol).
     validation_error — a certificate was read but failed chain validation
                        (self-signed, untrusted CA, hostname mismatch, expired).
+
+    `address` pins the connection to one IP; SNI and hostname verification
+    still use `domain`.
     """
+    result = {'expiry_date': None, 'error': None, 'validation_error': None, 'ip': address}
     try:
-        context = build_context(ca_file, ca_path)
-        with socket.create_connection((domain, port), timeout=CONNECT_TIMEOUT) as sock:
+        with socket.create_connection((address or domain, port), timeout=CONNECT_TIMEOUT) as sock:
+            # Recorded before the handshake so it survives a verification failure.
+            result['ip'] = sock.getpeername()[0]
+            context = build_context(ca_file, ca_path)
             with context.wrap_socket(sock, server_hostname=domain) as ssock:
                 cert = ssock.getpeercert()
-        return datetime.strptime(cert['notAfter'], '%b %d %H:%M:%S %Y %Z').date(), None, None
+        result['expiry_date'] = datetime.strptime(cert['notAfter'], '%b %d %H:%M:%S %Y %Z').date()
+        return result
     except ssl.SSLCertVerificationError as e:
         # Fall through — retry unverified so we can still read notAfter, but
         # keep why validation failed: an unverifiable cert is never "valid".
-        validation_error = getattr(e, 'verify_message', None) or str(e)
+        result['validation_error'] = getattr(e, 'verify_message', None) or str(e)
     except (ssl.SSLError, socket.timeout, ConnectionError, OSError, ValueError, KeyError) as e:
-        return None, str(e), None
+        result['error'] = str(e)
+        return result
 
     # Fetch the raw DER without validation and parse notAfter so we can report
-    # EXPIRED/UNTRUSTED with a real date instead of a generic error.
+    # EXPIRED/UNTRUSTED with a real date instead of a generic error. Pinned to
+    # the node we just talked to, so the date belongs to the cert that failed.
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
     try:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((domain, port), timeout=CONNECT_TIMEOUT) as sock:
+        with socket.create_connection((result['ip'], port), timeout=CONNECT_TIMEOUT) as sock:
             with context.wrap_socket(sock, server_hostname=domain) as ssock:
                 der = ssock.getpeercert(binary_form=True)
         if not der:
-            return None, "server presented no certificate", None
-        return _extract_not_after(der), None, validation_error
+            result['error'] = "server presented no certificate"
+            return result
+        result['expiry_date'] = _extract_not_after(der)
     except (ssl.SSLError, socket.timeout, ConnectionError, OSError, ValueError, KeyError, IndexError) as e:
-        return None, str(e), validation_error
+        result['error'] = str(e)
+    return result
 
 
 def create_sample_domains_file(filename):
@@ -296,6 +329,7 @@ def render_json(results, out=sys.stdout):
     payload = [{
         'domain': r['domain'],
         'port': r['port'],
+        'ip': r['ip'],
         'status': r['status'],
         'expiry_date': r['expiry_date'].isoformat() if r['expiry_date'] else None,
         'days_remaining': r['days_remaining'],
@@ -306,13 +340,18 @@ def render_json(results, out=sys.stdout):
     print(json.dumps(payload, indent=2), file=out)
 
 
-def render_results(results, counts, name_width, elapsed, out=sys.stdout):
+def render_results(results, counts, elapsed, out=sys.stdout, unit='domain'):
     """Print the result rows, the tally and the verdict."""
+    name_width = min(max((len(r['domain']) for r in results), default=0), 44)
+    # Only worth a column when some row actually resolved to an address.
+    ip_width = min(max((len(r['ip'] or '') for r in results), default=0), 39)
     for r in results:
         color_fn, label = STATUS_STYLE[r['status']]
         color = color_fn()
         name = r['domain'][:name_width]
         row = f"{INDENT}{color}{DOT}{Colors.END} {name:<{name_width}}  {color}{label:<10}{Colors.END}"
+        if ip_width:
+            row += f" {Colors.GRAY}{(r['ip'] or ''):<{ip_width + 1}}{Colors.END}"
         if r['error']:
             print(f"{row} {Colors.GRAY}{'':<24}{r['error'][:56]}{Colors.END}", file=out)
             continue
@@ -342,7 +381,7 @@ def render_results(results, counts, name_width, elapsed, out=sys.stdout):
 
     needs_attention = counts['expired'] + counts['untrusted'] + counts['error']
     if needs_attention:
-        noun, verb = ('domain', 'needs') if needs_attention == 1 else ('domains', 'need')
+        noun, verb = (unit, 'needs') if needs_attention == 1 else (unit + 's', 'need')
         print(f"{INDENT}{Colors.RED}✗{Colors.END} {needs_attention} {noun} {verb} attention", file=out)
     elif counts['expiring'] or counts['unverified']:
         print(f"{INDENT}{Colors.YELLOW}!{Colors.END} monitoring needed", file=out)
@@ -389,6 +428,7 @@ Examples:
   sslcheck -f domains.txt --log-file /var/log/sslcheck.log
   sslcheck -f internal.txt --ca-file /etc/pki/internal-ca.pem
   sslcheck -f appliances.txt --allow-untrusted
+  sslcheck -d example.com --all-ips
         """
     )
     parser.add_argument("-f", "--file", help="File containing list of domains (one per line)")
@@ -404,6 +444,9 @@ Examples:
     parser.add_argument("--json", action="store_true", help="Emit results as JSON (disables all decorative output)")
     parser.add_argument("--ca-file", help="Extra CA bundle (PEM) to trust, in addition to the system store")
     parser.add_argument("--ca-path", help="Directory of extra trusted CA certificates (OpenSSL hashed dir)")
+    parser.add_argument("--all-ips", action="store_true",
+                        help="Check every A/AAAA record separately — catches a chain "
+                             "deployed to some nodes of a rotation but not others")
     parser.add_argument("--allow-untrusted", action="store_true",
                         help="Treat certificates that fail chain validation as VALID with a warning "
                              "instead of UNTRUSTED (keeps exit 0; for internal PKI and appliances)")
@@ -461,14 +504,18 @@ Examples:
     current_date = datetime.now(timezone.utc).date()
 
     started = time.monotonic()
-    name_width = min(max(len(d) for d in domains), 44)
+    targets = resolve_targets(domains, args.port, args.all_ips)
+    name_width = min(max(len(label) for _, _, label in targets), 44)
 
     if not json_mode:
         meta = f"{len(domains)} domain{'s' if len(domains) != 1 else ''} · port {args.port} · threshold {threshold}d"
+        if args.all_ips:
+            meta += f" · {len(targets)} endpoints"
         print(f"{INDENT}{Colors.BOLD}sslcheck{Colors.END} {Colors.GRAY}{meta}{Colors.END}")
         print()
 
-    state = {d: {'status': 'pending', 'start': None, 'elapsed': None} for d in domains}
+    state = {label: {'status': 'pending', 'start': None, 'elapsed': None}
+             for _, _, label in targets}
     state_lock = Lock()
     spinner_pos = [0]
     lines_rendered = [0]
@@ -481,59 +528,61 @@ Examples:
             out.write(f'\033[{lines_rendered[0]}A')
         spin = SPINNER_CHARS[spinner_pos[0] % len(SPINNER_CHARS)]
         count = 0
-        for d in domains:
-            st = state[d]
+        for _, _, label in targets:
+            st = state[label]
             if st['status'] == 'pending' and st['start'] is None:
-                glyph, label, timing = f"{Colors.GRAY}{spin}", 'queued', ''
+                glyph, state_label, timing = f"{Colors.GRAY}{spin}", 'queued', ''
             elif st['status'] == 'pending':
-                glyph, label = f"{Colors.GRAY}{spin}", 'checking'
+                glyph, state_label = f"{Colors.GRAY}{spin}", 'checking'
                 timing = f"{time.monotonic() - st['start']:>4.1f}s"
             elif st['status'] == 'completed':
-                glyph, label, timing = f"{Colors.GREEN}{DOT}", 'done', f"{st['elapsed']:>4.1f}s"
+                glyph, state_label, timing = f"{Colors.GREEN}{DOT}", 'done', f"{st['elapsed']:>4.1f}s"
             else:
-                glyph, label, timing = f"{Colors.RED}{DOT}", 'failed', f"{st['elapsed']:>4.1f}s"
-            line = (f"{INDENT}{glyph}{Colors.END} {d[:name_width]:<{name_width}}  "
-                    f"{Colors.GRAY}{label:<9}{timing}{Colors.END}")
+                glyph, state_label, timing = f"{Colors.RED}{DOT}", 'failed', f"{st['elapsed']:>4.1f}s"
+            line = (f"{INDENT}{glyph}{Colors.END} {label[:name_width]:<{name_width}}  "
+                    f"{Colors.GRAY}{state_label:<9}{timing}{Colors.END}")
             out.write(f'\r\033[K{line}\n')
             count += 1
-        done = sum(1 for d in domains if state[d]['status'] != 'pending')
-        out.write(f'\r\033[K{INDENT}{Colors.GRAY}{done} of {len(domains)} checked{Colors.END}\n')
+        done = sum(1 for st in state.values() if st['status'] != 'pending')
+        out.write(f'\r\033[K{INDENT}{Colors.GRAY}{done} of {len(targets)} checked{Colors.END}\n')
         count += 1
         lines_rendered[0] = count
         out.flush()
 
-    def mark_done(domain, status):
+    def mark_done(label, status):
         with state_lock:
-            st = state[domain]
+            st = state[label]
             st['status'] = status
             st['elapsed'] = time.monotonic() - st['start']
             if animate:
                 render_live()
             elif not json_mode:
                 color = Colors.GREEN if status == 'completed' else Colors.RED
-                print(f"{INDENT}{color}{DOT}{Colors.END} {domain[:name_width]:<{name_width}}  "
+                print(f"{INDENT}{color}{DOT}{Colors.END} {label[:name_width]:<{name_width}}  "
                       f"{Colors.GRAY}{st['elapsed']:.1f}s{Colors.END}")
 
-    def check_domain(domain):
+    def check_target(target):
+        domain, address, label = target
         with state_lock:
-            state[domain]['start'] = time.monotonic()
-        expiry_date, error, validation_error = get_certificate_expiry(
-            domain, args.port, args.ca_file, args.ca_path)
-        if expiry_date:
-            days_remaining = (expiry_date - current_date).days
-            mark_done(domain, 'completed' if not validation_error or args.allow_untrusted else 'error')
-            return {'domain': domain, 'port': args.port, 'expiry_date': expiry_date,
-                    'days_remaining': days_remaining, 'error': None,
-                    'validation_error': validation_error}
-        mark_done(domain, 'error')
-        return {'domain': domain, 'port': args.port, 'expiry_date': None,
-                'days_remaining': None, 'error': error,
-                'validation_error': validation_error}
+            state[label]['start'] = time.monotonic()
+        cert = check_certificate(domain, args.port, args.ca_file, args.ca_path, address)
+        ok = cert['expiry_date'] is not None
+        mark_done(label, 'completed'
+                  if ok and (not cert['validation_error'] or args.allow_untrusted) else 'error')
+        return {
+            'domain': domain,
+            'port': args.port,
+            'ip': cert['ip'],
+            'expiry_date': cert['expiry_date'],
+            'days_remaining': (cert['expiry_date'] - current_date).days if ok else None,
+            'error': cert['error'],
+            'validation_error': cert['validation_error'],
+        }
 
     def spinner_ticker():
         while not stop_spinner[0]:
             with state_lock:
-                if not any(state[d]['status'] == 'pending' for d in domains):
+                if not any(st['status'] == 'pending' for st in state.values()):
                     break
                 spinner_pos[0] += 1
                 render_live()
@@ -549,7 +598,7 @@ Examples:
             Thread(target=spinner_ticker, daemon=True).start()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
-            futures = [executor.submit(check_domain, d) for d in domains]
+            futures = [executor.submit(check_target, t) for t in targets]
             for future in concurrent.futures.as_completed(futures):
                 results.append(future.result())
 
@@ -570,14 +619,16 @@ Examples:
             sys.stdout.flush()
 
     results.sort(key=lambda x: (x['error'] is not None,
-                                x['days_remaining'] if x['days_remaining'] is not None else float('-inf')))
+                                x['days_remaining'] if x['days_remaining'] is not None else float('-inf'),
+                                x['domain'], x['ip'] or ''))
 
     counts = summarize(results, threshold, args.allow_untrusted)
 
     if json_mode:
         render_json(results)
     else:
-        render_results(results, counts, name_width, time.monotonic() - started)
+        render_results(results, counts, time.monotonic() - started,
+                       unit='endpoint' if args.all_ips else 'domain')
 
     if args.log_file:
         log_results(results, counts, threshold)

@@ -55,6 +55,9 @@ sslcheck -f internal.txt --ca-file /etc/pki/internal-ca.pem
 
 # appliances you can't re-issue: report expiry, warn instead of failing
 sslcheck -f appliances.txt --allow-untrusted
+
+# check every node behind a DNS rotation, not just whichever one you land on
+sslcheck -d track.example.com --all-ips
 ```
 
 Create a sample file to get started:
@@ -76,6 +79,7 @@ sslcheck --create-sample
 | `--json` | Emit JSON instead of human-readable output |
 | `--ca-file` | Extra CA bundle (PEM) to trust, on top of the system store |
 | `--ca-path` | Directory of extra trusted CAs (OpenSSL hashed dir) |
+| `--all-ips` | Check every A/AAAA record separately instead of one node |
 | `--allow-untrusted` | Report validation failures as `valid` + warning instead of `untrusted` |
 | `--no-color` | Disable colors |
 | `--log-file` | Append results to a log file |
@@ -99,7 +103,7 @@ Priority: CLI flags → file (`-f`) → config.
 
 **Piped / redirected** — animation auto-disables, one line per completed domain, then the summary. Safe for `tee`, log files, and cron.
 
-**`--json`** — array of `{domain, port, status, expiry_date, days_remaining, verified, validation_error, error}`. Nothing else on stdout. `verified` is `false` whenever the chain failed validation, regardless of `status` or exit code, so a monitoring system can pick its own severity.
+**`--json`** — array of `{domain, port, ip, status, expiry_date, days_remaining, verified, validation_error, error}`. Nothing else on stdout. `verified` is `false` whenever the chain failed validation, regardless of `status` or exit code, so a monitoring system can pick its own severity.
 
 ## Exit codes
 
@@ -115,6 +119,31 @@ Priority: CLI flags → file (`-f`) → config.
 ```
 
 When stdout isn't a TTY, colors and animation are off automatically — no ANSI codes end up in your log.
+
+## DNS rotations
+
+Every row shows the IP that answered, because a domain is not a server. When a name
+resolves to several addresses, a plain run checks **one** of them — whichever the OS
+picks — so a chain fixed on some nodes and not others looks like a tool that returns a
+different answer every time you run it.
+
+`--all-ips` resolves every A and AAAA record and checks each node on its own row:
+
+```
+$ sslcheck -d track.example.com --all-ips
+  sslcheck 1 domain · port 443 · threshold 15d · 2 endpoints
+
+  ● track.example.com  valid      203.0.113.1   2026-12-25  60d left
+  ● track.example.com  untrusted  203.0.113.2   2026-12-25  60d left  unable to get local issuer certificate
+
+  1 valid · 1 untrusted
+  ✗ 1 endpoint needs attention
+```
+
+That is a half-finished rollout: the certificate was installed on one node of the
+rotation and not the other, so roughly half of all connections fail. Worth putting in
+cron for anything load-balanced — without it the check alternates green and red for no
+visible reason, or stays green while half your traffic breaks.
 
 ## Trust and validation
 
