@@ -1,0 +1,6 @@
+# local inventories — real domains and addresses never get committed
+domains.txt
+recipients.txt
+.sslcheck.env
+
+__pycache__/

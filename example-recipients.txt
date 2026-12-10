@@ -1,0 +1,3 @@
+# One address per line. Blank lines and # comments are ignored.
+ops@example.com
+oncall@example.com  # pager inbox

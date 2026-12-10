@@ -1,6 +1,6 @@
 # sslcheck
 
-Single-file, zero-dependency SSL/TLS certificate expiry monitor.
+Single-file, zero-dependency SSL/TLS certificate expiry monitor. Optional email alerts over any SMTP provider with its companion, [`sslnotify`](#email-alerts).
 
 ```bash
 sslcheck -d example.com
@@ -120,6 +120,161 @@ Priority: CLI flags → file (`-f`) → config.
 
 When stdout isn't a TTY, colors and animation are off automatically — no ANSI codes end up in your log.
 
+## Email alerts
+
+`sslnotify` turns a `--json` run into an email, over any SMTP server. It is a separate file so `sslcheck` stays single-file and dependency-free; it is stdlib-only too.
+
+```bash
+curl -O https://raw.githubusercontent.com/i04n/sslcheck/main/sslnotify.py
+chmod +x sslnotify.py
+sudo mv sslnotify.py /usr/local/bin/sslnotify
+```
+
+```bash
+# email if anything needs attention, stay silent otherwise
+sslcheck -f domains.txt -a 10 --json | sslnotify --to ops@example.com
+
+# recipients from a file, one per line
+sslcheck -f domains.txt -a 10 --json | sslnotify --to-file recipients.txt
+
+# see the message without sending it
+sslcheck -f domains.txt --json | sslnotify --dry-run
+
+# Spanish subject and body, only for certs that are already broken
+sslcheck -f domains.txt --json | sslnotify --lang es --on expired,error
+```
+
+The threshold is `sslcheck`'s: `sslnotify` reads `status` from the JSON and never recomputes days. One email lists every certificate that triggered it — domain, status, expiry date, days left, IP and error — as plain text and HTML. When nothing needs attention, nothing is sent and nothing is printed.
+
+```
+$ sslcheck -f domains.txt -a 10 --json | sslnotify --dry-run
+Subject: ⚠ 3 SSL certificates need attention
+
+SSL certificates that need attention
+
+3 certificate(s) expiring, expired, untrusted or unreachable.
+
+Domain            Status    Expires     Remaining           IP           Detail
+old.example.com   EXPIRED   2026-12-07  expired 3 days ago  203.0.113.4
+shop.example.com  EXPIRING  2026-12-18  8 days left         203.0.113.7
+gone.example.com  ERROR     —           —                   —            [Errno -2] Name or service not known
+
+0 of 3 certificates are fine.
+Checked by sslcheck on 2026-12-10 08:00 UTC
+```
+
+| Flag | Description |
+|------|-------------|
+| `--to` | Recipient(s), space-separated |
+| `--to-file` | File with one recipient per line; blank lines and `#` comments ignored |
+| `--from` | Sender address |
+| `--smtp-host` | SMTP server |
+| `--smtp-port` | SMTP port (default `587`); `465` means implicit TLS |
+| `--smtp-user` | SMTP login; omit for servers without auth |
+| `--no-starttls` | Do not upgrade to TLS — local relays on port 25 only |
+| `--on` | Statuses that trigger an alert (default `expiring,expired,untrusted,error`) |
+| `--lang` | `en` (default) or `es` |
+| `--dry-run` | Print the message instead of sending it |
+| `-i, --input` | Read the JSON from a file instead of stdin |
+
+Addresses, server and credentials can also come from the environment, so a cron line holds no addresses or secrets:
+
+| Variable | Same as |
+|----------|---------|
+| `SSLNOTIFY_TO` | `--to`, comma-separated |
+| `SSLNOTIFY_TO_FILE` | `--to-file` |
+| `SSLNOTIFY_FROM` | `--from` |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` | `--smtp-host` / `--smtp-port` / `--smtp-user` |
+| `SMTP_PASSWORD` | *no flag* — a password on the command line shows up in `ps` and in the crontab |
+
+Recipients are resolved as `--to` → `--to-file` → `SSLNOTIFY_TO_FILE` → `SSLNOTIFY_TO`. A recipients file looks like [`example-recipients.txt`](example-recipients.txt):
+
+```
+# One address per line. Blank lines and # comments are ignored.
+ops@example.com
+oncall@example.com  # pager inbox
+```
+
+Everyone on the list gets the same email with every certificate that needs attention, and sees the other recipients in `To:`.
+
+**Providers** — anything that speaks SMTP works. The sender must be on a domain the provider has verified.
+
+| Provider | `SMTP_HOST` | `SMTP_PORT` | `SMTP_USER` | `SMTP_PASSWORD` |
+|----------|-------------|-------------|-------------|-----------------|
+| Resend | `smtp.resend.com` | `465` | `resend` | API key |
+| Gmail / Google Workspace | `smtp.gmail.com` | `587` | full address | app password |
+| Microsoft 365 | `smtp.office365.com` | `587` | full address | account password |
+| Amazon SES | `email-smtp.<region>.amazonaws.com` | `587` | SMTP username | SMTP password |
+| Mailgun | `smtp.mailgun.org` | `587` | SMTP login | SMTP password |
+| Local relay (Postfix) | `localhost` | `25` | — | — (add `--no-starttls`) |
+
+**Cron** — keep the settings in a file only you can read:
+
+```bash
+cat > ~/.sslcheck.env <<'EOF'
+export SMTP_HOST=smtp.resend.com
+export SMTP_PORT=465
+export SMTP_USER=resend
+export SMTP_PASSWORD=re_xxx
+export SSLNOTIFY_FROM="SSL Check <ssl@example.com>"
+export SSLNOTIFY_TO_FILE=/etc/sslcheck/recipients.txt
+EOF
+chmod 600 ~/.sslcheck.env
+```
+
+```cron
+0 8 * * * . $HOME/.sslcheck.env && /usr/local/bin/sslcheck -f /etc/domains.txt -a 10 --json | /usr/local/bin/sslnotify
+```
+
+The SMTP settings are checked on every run, even when there is nothing to send: a broken setup fails the day you install it, not the day a certificate expires.
+
+**From a clone** — the repo's `.gitignore` already covers `domains.txt`, `recipients.txt` and `.sslcheck.env`, so the real inventory, addresses and key can live next to the code without ever being committed:
+
+```bash
+git clone https://github.com/i04n/sslcheck.git && cd sslcheck
+cp example-domains.txt domains.txt          # then edit
+cp example-recipients.txt recipients.txt    # then edit
+# create .sslcheck.env as above, with SSLNOTIFY_TO_FILE=recipients.txt
+chmod 600 .sslcheck.env
+```
+
+```cron
+0 8 * * * cd /path/to/sslcheck && . ./.sslcheck.env && python3 sslcheck.py -f domains.txt -a 10 --json | python3 sslnotify.py
+```
+
+**Test the setup** — before trusting the cron job, check both halves:
+
+```bash
+. ./.sslcheck.env
+
+# 1. the message, nothing sent, no SMTP settings needed
+python3 sslcheck.py -f domains.txt -a 10 --json | python3 sslnotify.py --dry-run
+
+# 2. a real delivery: a huge threshold turns every valid cert into "expiring"
+python3 sslcheck.py -f domains.txt -a 400 --json | python3 sslnotify.py
+```
+
+The second command should print `✓ alert sent to …` and the email should arrive. Then go back to your real threshold.
+
+**Troubleshooting**
+
+| Symptom | Likely cause |
+|---------|--------------|
+| `error: missing --to / --to-file / SSLNOTIFY_TO …` (exit `2`) | The env file was not sourced — in cron, `. ./.sslcheck.env` needs the `cd` first |
+| `could not send alert … (535 …)` | Wrong `SMTP_USER` / `SMTP_PASSWORD` (for Resend the user is literally `resend`; Gmail needs an app password) |
+| `could not send alert … 550` / sender rejected | `SSLNOTIFY_FROM` is not on a domain verified with the provider |
+| `could not send alert … timed out` / `Connection refused` | Port blocked by a firewall or hosting provider — try `465` instead of `587`, or vice versa |
+| `could not read sslcheck --json output` | `sslcheck` printed nothing to stdout — run it alone to see its error |
+| `✓ alert sent` but no email | Check spam; the provider's dashboard shows whether it was delivered |
+
+| Code | Meaning |
+|------|---------|
+| `0`  | Alert sent, or nothing needed one |
+| `1`  | The SMTP server refused or could not be reached |
+| `2`  | Invalid invocation or missing settings, or the input was not `sslcheck --json` output (e.g. `sslcheck` itself failed) |
+
+In a pipeline the exit code is `sslnotify`'s, so cron reports a failed alert; `sslcheck`'s own `1` for a bad certificate is what triggers the email instead.
+
 ## DNS rotations
 
 Every row shows the IP that answered, because a domain is not a server. When a name
@@ -180,13 +335,15 @@ sslcheck -f appliances.txt --allow-untrusted
 - A cert that fails validation costs two connections: one verifying, one to read the raw DER.
 - Expiry is compared by date in UTC, not by timestamp — `notAfter` is GMT, so the local clock is never used.
 - Duplicate entries in a domains file are checked once.
+- `sslnotify`: 15-second SMTP timeout; duplicate recipients get one copy; the recipients file is re-read on every run, so edits apply to the next cron run without touching the crontab.
 
 ## Tests
 
-Stdlib `unittest`, no network, no fixtures on disk — the ASN.1 parser is exercised against certificates built byte by byte in the test file.
+Stdlib `unittest`, no network, no fixtures on disk — the ASN.1 parser is exercised against certificates built byte by byte in the test file, and `sslnotify`'s SMTP session is mocked, so no email is ever sent.
 
 ```bash
 python3 -m unittest -v test_sslcheck
+python3 -m unittest -v test_sslnotify
 ```
 
 ## License
