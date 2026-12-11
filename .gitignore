@@ -1,0 +1,13 @@
+# sslcheck writes these into its own working directory, and an inventory can
+# hold private hostnames. Never let one reach a commit.
+domains.txt
+recipients.txt
+sslcheck.conf
+.sslcheck.env
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+
+.claude
